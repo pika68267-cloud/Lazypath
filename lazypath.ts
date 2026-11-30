@@ -5242,6 +5242,24 @@ async function verifyLogin(user: string, password: string): Promise<boolean> {
   return sameSecret(user, cfg.user) && sameSecret(password, cfg.password);
 }
 
+/** Bearer token is `username.password` for D1 multi-user, or just `password` for local mode. */
+async function verifyBearerToken(token: string): Promise<boolean> {
+  if (!token) return false;
+  if (D1) {
+    // Try username.password format first
+    const dot = token.indexOf(".");
+    if (dot > 0) {
+      const user = token.slice(0, dot);
+      const password = token.slice(dot + 1);
+      return await verifyLogin(user, password);
+    }
+    // Fallback: token might be just password for owner account
+    const owner = await ownerAccount();
+    return !!owner && checkPassword(token, owner.hash);
+  }
+  return sameSecret(token, loadConfig().password);
+}
+
 function sameSecret(a: string, b: string): boolean {
   if (!a || !b) return false;
   const x = Buffer.from(a);
@@ -5277,11 +5295,7 @@ async function credentialed(req: IncomingMessage): Promise<boolean> {
   if (header.startsWith("Bearer ")) {
     const token = header.slice(7);
     if (!token) return false;
-    if (D1) {
-      const owner = await ownerAccount();
-      return !!owner && checkPassword(token, owner.hash);
-    }
-    return sameSecret(token, loadConfig().password);
+    return await verifyBearerToken(token);
   }
   const raw = cookieValue(req.headers.cookie ?? "", "lp_session");
   const cut = raw.lastIndexOf(".");
