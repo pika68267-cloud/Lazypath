@@ -5185,12 +5185,20 @@ function d1Ready(): Promise<void> {
   return d1Schema;
 }
 
+async function findAccount(username: string): Promise<AccountRow | null> {
+  if (!D1) return null;
+  await d1Ready();
+  const q = await d1Query("SELECT username, hash FROM accounts WHERE username = ?", [username]);
+  const row = q.results?.[0];
+  return row ? { username: String(row.username), hash: String(row.hash) } : null;
+}
+
 async function ownerAccount(): Promise<AccountRow | null> {
   if (!D1) return null;
   await d1Ready();
-  const q = await d1Query("SELECT username, hash FROM accounts LIMIT 1");
+  const q = await d1Query("SELECT username, hash FROM accounts WHERE username = ?", [process.env.LAZYPATH_USER || "admin"]);
   const row = q.results?.[0];
-  return row ? { username: String(row.username), hash: String(row.hash) } : null;
+  return row ? { username: String(row.username), hash: String(row.hash || "") } : null;
 }
 
 /** scrypt, salted per account, stored as salt$hash - the plaintext password never lands in D1. */
@@ -5208,16 +5216,17 @@ function checkPassword(password: string, stored: string): boolean {
   return timingSafeEqual(want, got);
 }
 
+/** Multi-user account creation. D1 enforces UNIQUE on username. */
 async function claimAccount(username: string, password: string): Promise<boolean> {
   await d1Ready();
-  const q = await d1Query("INSERT INTO accounts (username, hash, created) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM accounts)", [username, hashPassword(password), Date.now()]);
+  const q = await d1Query("INSERT INTO accounts (username, hash, created) VALUES (?, ?, ?)", [username, hashPassword(password), Date.now()]);
   return (q.meta?.changes ?? 0) === 1;
 }
 
 type SignupState = "open" | "claimed" | "env" | "needsdb";
 
 async function signupState(): Promise<SignupState> {
-  if (D1) return (await ownerAccount()) ? "claimed" : "open";
+  if (D1) return "open"; // Multi-user: always open
   if (process.env.LAZYPATH_PASSWORD) return "env";
   if (PUBLIC) return "needsdb";
   return loadConfig().accountCreated ? "claimed" : "open";
@@ -5226,8 +5235,8 @@ async function signupState(): Promise<SignupState> {
 async function verifyLogin(user: string, password: string): Promise<boolean> {
   if (!user || !password) return false;
   if (D1) {
-    const owner = await ownerAccount();
-    return !!owner && sameSecret(user, owner.username) && checkPassword(password, owner.hash);
+    const account = await findAccount(user);
+    return !!account && checkPassword(password, account.hash);
   }
   const cfg = loadConfig();
   return sameSecret(user, cfg.user) && sameSecret(password, cfg.password);
@@ -5243,12 +5252,12 @@ function sameSecret(a: string, b: string): boolean {
 /** Stateless on purpose: an instance that never saw the sign-in still has to verify the
  *  cookie. With D1 the key is per-user (stable across cold starts);
  *  locally it is the password, so changing it drops every session. */
-function sessionSecret(): string {
-  return D1 ? createHash("sha256").update(`lazypath.d1.${CF_DB}.${CF_TOKEN}`).digest("hex") : loadConfig().password;
+function sessionSecret(user: string): string {
+  return D1 ? createHash("sha256").update(`lazypath.d1.${CF_DB}.${user}`).digest("hex") : loadConfig().password;
 }
 
 function sessionToken(user: string): string {
-  return createHmac("sha256", sessionSecret()).update(`lazypath.session.${user}`).digest("hex");
+  return createHmac("sha256", sessionSecret(user)).update(`lazypath.session.${user}`).digest("hex");
 }
 
 function sessionCookie(user: string): string {
@@ -5691,8 +5700,8 @@ function signupPage(state: SignupState, err: string): string {
   let inner: string;
   if (state === "open") {
     inner = String.raw`
-  <h1>Claim your gateway</h1>
-  <p class="authsub">One gateway, one owner. The first account created is the only account — after that, sign-up closes for good.</p>
+  <h1>Create your account</h1>
+  <p class="authsub">Each user has their own account. Sign up with a username and password to start connecting providers.</p>
   ${err ? `<div class="banner err">${esc(err)}</div>` : ""}
   <form class="auth" method="post" action="/signup">
     <div class="field"><label for="un">Username</label><input id="un" name="user" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="pick a username" required autofocus><div class="hint" id="unhint"></div></div>
@@ -5820,7 +5829,8 @@ async function route(req: IncomingMessage, res: ServerResponse) {
       if (invalid) return html(res, 400, signupPage("open", invalid));
       try {
         if (D1) {
-          if (!(await claimAccount(user, pw))) return html(res, 409, signupPage("claimed", ""));
+          const ok = await claimAccount(user, pw);
+          if (!ok) return html(res, 409, signupPage("open", "Username already taken. Choose another."));
         } else {
           const cfg = loadConfig();
           cfg.user = user;
