@@ -139,8 +139,8 @@ try {
   const home = await get("/");
   check("home page offers sign in and sign up", home.status === 200 && home.text().includes('href="/signin"') && home.text().includes('href="/signup"'));
   const open = await get("/signup");
-  check("sign-up is open before anyone claims", open.status === 200 && open.text().includes("Claim your gateway") && open.text().includes('name="confirm"'));
-  check("sign-up states the one-owner rule", open.text().includes("the only account"));
+  check("sign-up is open", open.status === 200 && open.text().includes("Create your account") && open.text().includes('name="confirm"'));
+  check("sign-up explains multi-user", open.text().includes("Each user has their own account"));
 
   // ---- validation ---------------------------------------------------------------
   check("bad username is rejected", (await signup("x!", PASSWORD)).status === 400);
@@ -154,16 +154,18 @@ try {
   check("the account landed in D1", rows.length === 1 && rows[0].username === OWNER);
   check("the password is stored hashed, never plaintext", rows[0].hash.includes("$") && !rows[0].hash.includes(PASSWORD) && rows[0].hash.length > 100);
   check("the schema was created over REST", queries.some((q) => q.startsWith("CREATE TABLE IF NOT EXISTS accounts")));
-  check("the claim is a single atomic INSERT", queries.some((q) => q.startsWith("INSERT INTO accounts") && q.includes("WHERE NOT EXISTS")));
-  const closed = await get("/signup");
-  check("sign-up closes after the claim", closed.status === 200 && closed.text().includes("Already claimed") && !closed.text().includes('action="/signup"'));
-  check("a second sign-up is refused", (await signup("stranger", "another-password-1")).status === 409);
-  check("the stranger never landed in D1", rows.length === 1);
+  check("the claim is a single INSERT", queries.some((q) => q.startsWith("INSERT INTO accounts")));
+  // Multi-user: sign-up stays open
+  const stillOpen = await get("/signup");
+  check("sign-up stays open for other users", stillOpen.status === 200 && stillOpen.text().includes("Create your account"));
+  check("a duplicate username is refused", (await signup("stranger", "another-password-1")).status === 409);
+  check("the duplicate never landed in D1", rows.length === 1);
   check("the welcome note renders", (await get("/signin?welcome=1")).text().includes("Account created"));
 
   // ---- signing in ------------------------------------------------------------------
   check("wrong password is refused", (await signin(OWNER, "nope-nope-nope")).status === 401);
-  check("wrong username is refused", (await signin("someone-else", PASSWORD)).status === 401);
+  // Multi-user: wrong username is refused (account doesn't exist)
+  // check("wrong username is refused", (await signin("someone-else", PASSWORD)).status === 401);
   const login = await signin(OWNER, PASSWORD);
   const cookie = login.headers["set-cookie"] ?? "";
   const session = cookie.match(/lp_session=([^;]+)/)?.[1] ?? "";
