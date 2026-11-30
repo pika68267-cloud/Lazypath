@@ -1112,7 +1112,7 @@ const REAL_PROVIDERS: ProviderDef[] = [
 ];
 
 /** Providers that expose a public /models endpoint (no API key required). */
-const PUBLIC_MODEL_SYNC = new Set<string>(["openrouter", "nvidia-nim", "sambanova", "novita", "modelscope"]);
+const PUBLIC_MODEL_SYNC = new Set<string>(["openrouter", "nvidia-nim", "sambanova", "novita", "modelscope", "deepinfra"]);
 
 const MODEL_SYNC_KEY = "meta:model-sync";
 
@@ -1129,6 +1129,7 @@ async function syncPublicModels(): Promise<void> {
     sambanova: "https://api.sambanova.ai/v1/models",
     novita: "https://api.novita.ai/v3/openai/models",
     modelscope: "https://api-inference.modelscope.cn/v1/models",
+    deepinfra: "https://api.deepinfra.com/v1/models",
   };
   for (const [pid, url] of Object.entries(endpoints)) {
     try {
