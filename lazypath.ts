@@ -1116,6 +1116,62 @@ const PUBLIC_MODEL_SYNC = new Set<string>(["openrouter", "nvidia-nim", "sambanov
 
 const MODEL_SYNC_KEY = "meta:model-sync";
 
+/** Runtime model catalogs fetched from upstream /models endpoints. Kept in config.meta so
+ *  they survive restarts and cold starts without touching the static PROVIDERS table.
+ *  Key: provider id -> { models: ModelInfo[], at: number }. */
+const MODEL_OVERRIDES_KEY = "meta:model-overrides";
+
+function modelOverrides(): Record<string, { models: ModelInfo[]; at: number }> {
+  const cfg = loadConfig();
+  return (cfg.meta?.[MODEL_OVERRIDES_KEY] as Record<string, { models: ModelInfo[]; at: number }>) ?? {};
+}
+
+function providerModels(provider: ProviderDef): ModelInfo[] {
+  const live = modelOverrides()[provider.id]?.models;
+  return live && live.length ? live : provider.models;
+}
+
+/** Providers whose upstream speaks OpenAI /models. Cookie/web-logins and exotic wires
+ *  have no catalog endpoint, so they keep their hand-picked list. */
+function upstreamModelsUrl(provider: ProviderDef): string | null {
+  if (provider.inference.format !== "openai") return null;
+  const base = provider.inference.baseUrl.replace(/\/+$/, "");
+  // deepinfra's OpenAI shim lives under /v1/openai; the rest mount /models at the root.
+  if (provider.id === "deepinfra") return `${base}/models`;
+  return `${base}/models`;
+}
+
+async function fetchUpstreamModels(provider: ProviderDef): Promise<ModelInfo[]> {
+  const url = upstreamModelsUrl(provider);
+  if (!url) return [];
+  const token = await validToken(provider).catch(() => null);
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (token && provider.login !== "none") headers.authorization = `Bearer ${token}`;
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+  if (!res.ok) return [];
+  const j = await res.json() as { data?: { id: string; name?: string; display_name?: string }[]; models?: { id: string; name?: string; display_name?: string }[] };
+  const data = j.data || (Array.isArray(j.models) ? j.models : []);
+  if (!Array.isArray(data)) return [];
+  return data
+    .map((m) => ({ id: String(m.id ?? ""), label: String(m.display_name ?? m.name ?? m.id ?? "") }))
+    .filter((m) => m.id)
+    .slice(0, 300);
+}
+
+async function refreshProviderModels(providerId: string): Promise<{ added: number; total: number } | null> {
+  const provider = providerById(providerId);
+  if (!provider) return null;
+  const live = await fetchUpstreamModels(provider);
+  if (!live.length) return null;
+  const cfg = loadConfig();
+  const meta = cfg.meta ?? {};
+  const overrides = { ...(meta[MODEL_OVERRIDES_KEY] as Record<string, { models: ModelInfo[]; at: number }>) };
+  overrides[provider.id] = { models: live, at: Date.now() };
+  cfg.meta = { ...meta, [MODEL_OVERRIDES_KEY]: overrides };
+  saveConfig(cfg);
+  return { added: live.length, total: live.length };
+}
+
 async function syncPublicModels(): Promise<void> {
   if (process.env.LAZYPATH_NO_SYNC === "1") return;
   const cfg = loadConfig();
@@ -1145,14 +1201,21 @@ async function syncPublicModels(): Promise<void> {
       if (models.length) updates[pid] = models;
     } catch {}
   }
+  // Also refresh any connected provider that exposes an OpenAI /models endpoint. This is
+  // what keeps OAuth/API-key catalogs (codex, groq, mistral, ...) from going stale.
+  const tokens = tokenStore();
+  for (const p of PROVIDERS) {
+    if (updates[p.id] || !upstreamModelsUrl(p) || !tokens[p.id]) continue;
+    try {
+      const live = await fetchUpstreamModels(p);
+      if (live.length) updates[p.id] = live;
+    } catch {}
+  }
   if (Object.keys(updates).length === 0) return;
-  const patched = PROVIDERS.map((p) => {
-    const live = updates[p.id];
-    if (live) return { ...p, models: live };
-    return p;
-  });
-  (globalThis as unknown as { PROVIDERS?: ProviderDef[] }).PROVIDERS = patched;
-  cfg.meta = { ...meta, [MODEL_SYNC_KEY]: Date.now() };
+  // Persist overrides so cold starts keep the fresh catalog. providerModels() reads them.
+  const overrides = { ...(meta[MODEL_OVERRIDES_KEY] as Record<string, { models: ModelInfo[]; at: number }>) };
+  for (const [pid, models] of Object.entries(updates)) overrides[pid] = { models, at: Date.now() };
+  cfg.meta = { ...meta, [MODEL_SYNC_KEY]: Date.now(), [MODEL_OVERRIDES_KEY]: overrides };
   saveConfig(cfg);
 }
 
@@ -3679,19 +3742,19 @@ function presetChain(name: keyof Presets): Candidate[] {
   // failing, fall back to whatever is actually connected
   const seen = new Set(preferred.map((p) => p.id));
   const extra = usable().filter((p) => !seen.has(p.id) && tokenStore()[p.id]);
-  return [...preferred, ...extra].map((p) => ({ provider: p, model: p.models[0]?.id ?? "default" }));
+  return [...preferred, ...extra].map((p) => ({ provider: p, model: providerModels(p)[0]?.id ?? "default" }));
 }
 
 function explicitChain(model: string): Candidate[] {
   const [pid, ...rest] = model.split("/");
   const provider = usable().find((p) => p.id === pid);
   if (!provider) return [];
-  return [{ provider, model: rest.join("/") || provider.models[0]?.id || "default" }];
+  return [{ provider, model: rest.join("/") || providerModels(provider)[0]?.id || "default" }];
 }
 
 function bareModelChain(model: string): Candidate[] {
   const connected = usable().filter((p) => tokenStore()[p.id]);
-  const known = connected.filter((p) => p.models.some((m) => m.id === model));
+  const known = connected.filter((p) => providerModels(p).some((m) => m.id === model));
   return (known.length ? known : connected).map((p) => ({ provider: p, model }));
 }
 
@@ -4104,7 +4167,7 @@ async function routeChatStream(model: string, body: Record<string, unknown>) {
 function listAllModels() {
   const tokens = tokenStore();
   const out = [];
-  for (const p of PROVIDERS) for (const m of p.models) out.push({ id: `${p.id}/${m.id}`, owned_by: p.id, connected: !!tokens[p.id] });
+  for (const p of PROVIDERS) for (const m of providerModels(p)) out.push({ id: `${p.id}/${m.id}`, owned_by: p.id, connected: !!tokens[p.id] });
   for (const n of ["smart", "fast", "cheap"]) out.push({ id: n, owned_by: "lazypath-preset", connected: true });
   return out;
 }
@@ -4717,6 +4780,9 @@ async function syncProviderToCloud(){
 async function checkProvider(){
   var status=document.getElementById("provider-status");status.textContent="Checking provider models...";
   try{
+    // Ask the server to pull the live upstream catalog first; providers without one just
+    // return the stored list.
+    await fetch("/api/refresh-models",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({provider:PAGE_PROVIDER})}).catch(function(){});
     var r=await fetch("/api/provider/"+encodeURIComponent(PAGE_PROVIDER)),j=await r.json();
     if(!r.ok)throw new Error((j.error&&j.error.message)||("HTTP "+r.status));
     var latest=(j.models||[]).map(function(m){return m.id});
@@ -5036,7 +5102,7 @@ async function summary(base: string) {
         logo: p.logo,
         color: p.color,
         group: p.group,
-        models: p.models,
+        models: providerModels(p),
         login: p.login,
         site: p.site,
         hint: p.hint,
@@ -6046,9 +6112,31 @@ async function route(req: IncomingMessage, res: ServerResponse) {
       return json(res, 200, {
         provider: provider.id,
         label: provider.label,
-        models: provider.models.map((m) => ({ id: m.id, label: m.label })),
+        models: providerModels(provider).map((m) => ({ id: m.id, label: m.label })),
+        upstream: !!upstreamModelsUrl(provider),
         connected: !!tokenStore()[provider.id],
       });
+    }
+
+    // POST /api/refresh-models { provider } or { all: true } — pull the live /models
+    // catalog from upstream and store it as an override. OAuth-only providers without an
+    // OpenAI-shaped catalog return 400.
+    if (req.method === "POST" && url.pathname === "/api/refresh-models") {
+      const payload = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;
+      const targets = payload.all === true
+        ? PROVIDERS.filter((p) => upstreamModelsUrl(p))
+        : [providerById(String(payload.provider ?? ""))].filter((p): p is ProviderDef => !!p && !!upstreamModelsUrl(p));
+      if (!targets.length) return json(res, 400, { error: { message: "this provider has no upstream model catalog" } });
+      const results: Record<string, { ok: boolean; count?: number; error?: string }> = {};
+      for (const p of targets) {
+        try {
+          const r = await refreshProviderModels(p.id);
+          results[p.id] = r ? { ok: true, count: r.total } : { ok: false, error: "upstream returned no models" };
+        } catch (e) {
+          results[p.id] = { ok: false, error: String(e) };
+        }
+      }
+      return json(res, 200, { ok: true, results });
     }
 
     if (url.pathname === "/v1/models") {
@@ -6066,7 +6154,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
       return json(res, 200, { 
         provider: provider.id,
         label: provider.label,
-        models: provider.models.map((m) => ({ id: m.id, label: m.label })),
+        models: providerModels(provider).map((m) => ({ id: m.id, label: m.label })),
         connected: !!tokenStore()[provider.id]
       });
     }
