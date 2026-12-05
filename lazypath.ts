@@ -589,10 +589,12 @@ const REAL_PROVIDERS: ProviderDef[] = [
       headers: { originator: "codex_cli_rs", version: "0.46.0" },
     },
     models: [
-      { id: "gpt-4.1", label: "GPT-4.1" },
-      { id: "gpt-4.1-nano", label: "GPT-4.1 Nano" },
-      { id: "gpt-4o", label: "GPT-4o" },
-      { id: "gpt-4o-mini", label: "GPT-4o Mini" },
+      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
+      { id: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
+      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+      { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
+      { id: "gpt-6-astra", label: "GPT-6 Astra" },
+      { id: "gpt-6-luna", label: "GPT-6 Luna" },
     ],
   },
   {
