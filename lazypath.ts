@@ -1112,7 +1112,7 @@ const REAL_PROVIDERS: ProviderDef[] = [
 ];
 
 /** Providers that expose a public /models endpoint (no API key required). */
-const PUBLIC_MODEL_SYNC = new Set<string>(["openrouter", "nvidia-nim", "sambanova", "novita", "modelscope", "deepinfra"]);
+const PUBLIC_MODEL_SYNC = new Set<string>(["openrouter", "nvidia-nim", "sambanova", "novita", "modelscope", "deepinfra", "pollinations"]);
 
 const MODEL_SYNC_KEY = "meta:model-sync";
 
@@ -1134,6 +1134,9 @@ function providerModels(provider: ProviderDef): ModelInfo[] {
 /** Providers whose upstream speaks OpenAI /models. Cookie/web-logins and exotic wires
  *  have no catalog endpoint, so they keep their hand-picked list. */
 function upstreamModelsUrl(provider: ProviderDef): string | null {
+  // OpenAI-compatible providers (including OAuth ones like codex, grok) have /models
+  // endpoints when authenticated with a token. Non-OpenAI formats (kiro, copilot, etc.)
+  // do not, so they keep their hand-picked list.
   if (provider.inference.format !== "openai") return null;
   const base = provider.inference.baseUrl.replace(/\/+$/, "");
   // deepinfra's OpenAI shim lives under /v1/openai; the rest mount /models at the root.
@@ -1186,6 +1189,7 @@ async function syncPublicModels(): Promise<void> {
     novita: "https://api.novita.ai/v3/openai/models",
     modelscope: "https://api-inference.modelscope.cn/v1/models",
     deepinfra: "https://api.deepinfra.com/v1/models",
+    pollinations: "https://text.pollinations.ai/models",
   };
   for (const [pid, url] of Object.entries(endpoints)) {
     try {
